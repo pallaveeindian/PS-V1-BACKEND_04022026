@@ -124,16 +124,16 @@ class PortalSummaryReportAPIView(APIView):
             return end_entry
         return {
             "b_st": {
-                k: max(0, end_entry["b_st"][k] - base_entry["b_st"][k])
+                k: end_entry["b_st"][k] - base_entry["b_st"][k]
                 for k in self.STAT_KEYS
             },
             "p_st": {
-                k: max(0, end_entry["p_st"][k] - base_entry["p_st"][k])
+                k: end_entry["p_st"][k] - base_entry["p_st"][k]
                 for k in self.STAT_KEYS
             },
-            "onb": max(0, end_entry["onb"] - base_entry["onb"]),
+            "onb": end_entry["onb"] - base_entry["onb"],
             "tgt": end_entry["tgt"],
-            "trn": max(0, end_entry["trn"] - base_entry["trn"]),
+            "trn": end_entry["trn"] - base_entry["trn"],
         }
 
     def _get_snapshot_response(

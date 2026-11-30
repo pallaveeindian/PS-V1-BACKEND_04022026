@@ -2049,7 +2049,7 @@ class BatchesListView(APIView):
             qs = qs.filter(training_plan__theme_id=theme_id)
 
         if partner_id:
-            qs = qs.filter(training_plan__partner_id=partner_id)
+            qs = qs.filter(partner_id=partner_id)
 
         if training_type:
             qs = qs.filter(participant_type=training_type)
