@@ -63,6 +63,9 @@ from TMS.api.TPlanSequence.views import TrainingPlanSequenceReportAPIView
 # Engagement Check api
 from TMS.api.EngagementCheck.views import ParticipantStatusCheckAPI
 
+# Sequence Plan Check api
+from TMS.api.SeqPlanCheck.views import SeqPlanCheckAPIView
+
 # Training Plan Sequence api
 from TMS.api.TPlanSequence.list import TrainingPlanSequenceListAPIView
 from TMS.api.TPlanSequence.create import CreateTrainingPlanSequenceAPIView
@@ -512,6 +515,9 @@ urlpatterns = [
 
     # Participant engagement Checks
     path('participant/status/', ParticipantStatusCheckAPI.as_view(), name='participant_status_check'),
+
+    # Sequence Plan check
+    path("seq-plan-check/", SeqPlanCheckAPIView.as_view(), name="tms-seq-plan-check"),
 
     # Training Plan Sequence Creation API
     path('tplan-sequence/list/', TrainingPlanSequenceListAPIView.as_view(), name='list-sequence-plans'),

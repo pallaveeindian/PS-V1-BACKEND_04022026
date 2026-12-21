@@ -320,7 +320,7 @@ class MasterTrainer(SoftDeleteMixin):
     profile_picture = models.ImageField(upload_to='trainer_pfps/', blank=True, null=True)
     date_of_birth = models.DateField(blank=True, null=True)
     mobile_no = models.CharField(
-        "Mobile No.", max_length=20, blank=True, null=True, db_index=True
+        "Mobile No.", max_length=20, blank=True, null=True, db_index=True, unique=True
     )
     aadhaar_no = models.CharField("Aadhaar No", max_length=20, blank=True, null=True)
 
@@ -511,6 +511,8 @@ class TrainingPartnerBank(SoftDeleteMixin):
     bank_branch = models.CharField("Branch", max_length=255, blank=True, null=True)
     bank_ifsc = models.CharField("IFSC / Routing", max_length=32, blank=True, null=True)
     bank_account_number = models.CharField("Account Number", max_length=64, blank=True, null=True)
+    gstin = models.CharField("GSTIN", max_length=64, blank=True, null=True)
+    pan = models.CharField("PAN", max_length=64, blank=True, null=True)
 
     class Meta:
         db_table = 'tms_tpbanks'

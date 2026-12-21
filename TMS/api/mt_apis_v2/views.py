@@ -86,6 +86,15 @@ class MasterTrainerCreateAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, *args, **kwargs):
+        # SURGICAL PRIMARY CHECK: Enforce unique mobile_no across ALL DB rows (active + deleted)
+        raw_mobile = request.data.get('mobile_no')
+        mobile_no = str(raw_mobile).strip() if raw_mobile is not None else ''
+        if mobile_no and MasterTrainer.objects.filter(mobile_no=mobile_no).exists():
+            return Response(
+                {"error": "Mobile number already exists in the database."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         username = request.data.get('username')
         if not username:
             return Response({"error": "username is required."}, status=status.HTTP_400_BAD_REQUEST)
@@ -173,6 +182,16 @@ class MasterTrainerUpdateAPIView(APIView):
         except MasterTrainer.DoesNotExist:
             return Response({"error": "Master Trainer not found."}, status=status.HTTP_404_NOT_FOUND)
 
+        # SURGICAL PRIMARY CHECK: Enforce unique mobile_no across ALL other DB rows (active + deleted)
+        if 'mobile_no' in request.data:
+            raw_mobile = request.data.get('mobile_no')
+            mobile_no = str(raw_mobile).strip() if raw_mobile is not None else ''
+            if mobile_no and MasterTrainer.objects.filter(mobile_no=mobile_no).exclude(id=trainer.id).exists():
+                return Response(
+                    {"error": "Mobile number already exists in the database."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         serializer = MasterTrainerWriteSerializer(trainer, data=request.data, partial=True)
         
         if serializer.is_valid():
@@ -241,7 +260,7 @@ class MasterTrainerDeleteAPIView(APIView):
             return Response({"message": "Trainer, User, and Certificates successfully deleted."}, status=status.HTTP_200_OK)
         except Exception as e:
             return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
+            
 # ---------------------------------------------------------
 # 6) Bulk Certificate Upload API
 # ---------------------------------------------------------
