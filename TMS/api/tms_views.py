@@ -2685,6 +2685,7 @@ class BulkTrainingEngagementCheckAPI(APIView):
     {
         "eligible_ids": [...],
         "engaged_ids": [...] # IDs of participants who already completed or are in BATCHING for this training
+        "engaged_id_trs": { "id1": 101, "id2": 102 } # Mapping of engaged participant IDs to their active TrainingRequest IDs
     }
     """
 
