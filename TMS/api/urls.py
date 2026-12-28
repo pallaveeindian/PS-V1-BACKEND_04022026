@@ -77,6 +77,10 @@ from TMS.api.BatchHistory_v1.views import *
 # Trained Particiapants Report API
 from TMS.api.TrainedParticipantsReport.views import TrainedParticipantsReportAPIView
 
+# BMS Lokos Sync service
+from TMS.api.LokosBeneficiarySync.views import LokosOnDemandSHGSyncAPIView
+from TMS.api.LokosBeneficiarySync.report_views import LokosSyncHealthStatusAPIView, PLDTransitionReportAPIView
+
 router = DefaultRouter()
 
 # Masters
@@ -547,4 +551,21 @@ urlpatterns = [
         TrainedParticipantsReportAPIView.as_view(),
         name="trained-participants-report",
     ),
+
+    # BMS Lokos Sync service
+    path(
+        "lokos-sync/shg/",
+        LokosOnDemandSHGSyncAPIView.as_view(),
+        name="tms-lokos-ondemand-shg-sync",
+    ),    
+    path(
+        "lokos-sync/status/",
+        LokosSyncHealthStatusAPIView.as_view(),
+        name="tms-lokos-sync-health-status",
+    ),
+    path(
+        "tms-reports/pld-transitions/",
+        PLDTransitionReportAPIView.as_view(),
+        name="tms-pld-transition-report",
+    ),    
 ]

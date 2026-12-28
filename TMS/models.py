@@ -975,6 +975,9 @@ class TRBeneficiary(SoftDeleteMixin):
 
     CB_selected = models.BooleanField(default=False)
 
+    # LOKOS Sync Tracking timestamp (for incremental updates)
+    last_lokos_synced_at = models.DateTimeField(null=True,blank=True)
+
     class Meta:
         db_table = 'tms_trbeneficiary'
         managed = True
@@ -982,6 +985,13 @@ class TRBeneficiary(SoftDeleteMixin):
             models.Index(fields=['training']),
             models.Index(fields=['lokos_shg_code']),
             models.Index(fields=['lokos_member_code']),
+
+            # Composite index for optimized SHG-wise member lookups
+            models.Index(
+                fields=['lokos_shg_code', 'lokos_member_code'],
+                name='idx_trb_shg_member'
+            ),
+
             models.Index(fields=['pld_status']),
             models.Index(fields=['district']),
             models.Index(fields=['block']),
@@ -2270,3 +2280,87 @@ class TMSPortalSummary(SoftDeleteMixin):
         loc = self.block_name or self.district_name or "UP STATE"
         plan_lbl = self.training_plan_name or "ALL PLANS"
         return f"[{self.snapshot_date}] {self.financial_year} | {self.scope_level} | {loc} | {plan_lbl}"     
+
+# LokOS SHG Sync Tracker Model
+class LokosSHGSyncTracker(SoftDeleteMixin):
+    id = models.BigAutoField(primary_key=True)
+    lokos_shg_code = models.CharField(max_length=100, unique=True, db_index=True)
+
+    STATUS_CHOICES = [
+        ("PENDING", "Pending"),
+        ("SUCCESS", "Success"),
+        ("FAILED", "Failed"),
+        ("NOT_FOUND", "Not Found in LokOS"),
+    ]
+    sync_status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="PENDING", db_index=True)
+    priority = models.PositiveSmallIntegerField(default=5, db_index=True)  # 1 = Urgent/New TR, 5 = Routine
+
+    last_synced_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    next_retry_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    retry_count = models.PositiveSmallIntegerField(default=0)
+
+    lokos_shg_updated_date = models.CharField(max_length=50, null=True, blank=True)  # from API "updated_date"
+    payload_hash = models.CharField(max_length=64, null=True, blank=True)            # SHA-256 to skip unchanged SHGs
+    last_error = models.TextField(null=True, blank=True)
+
+    class Meta:
+        db_table = "tms_lokos_shg_sync_tracker"
+        managed = True
+        indexes = [
+            models.Index(fields=["sync_status", "priority", "last_synced_at"]),
+            models.Index(fields=["next_retry_at"]),
+        ]        
+
+# Beneficiary PLD Transition Log Model
+class BeneficiaryPLDTransitionLog(SoftDeleteMixin):
+    id = models.BigAutoField(primary_key=True)
+
+    lokos_shg_code = models.CharField(max_length=100, db_index=True)
+    lokos_shg_name = models.CharField(max_length=255, null=True, blank=True)
+    lokos_member_code = models.CharField(max_length=100, db_index=True)
+    member_name = models.CharField(max_length=255, null=True, blank=True)
+
+    # Latest active TRBeneficiary reference & geography snapshot
+    tr_beneficiary = models.ForeignKey(
+        TRBeneficiary, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="pld_transitions"
+    )
+    district = models.ForeignKey(MasterDistrict, on_delete=models.DO_NOTHING, null=True, blank=True)
+    block = models.ForeignKey(MasterBlock, on_delete=models.DO_NOTHING, null=True, blank=True)
+    panchayat = models.ForeignKey(MasterPanchayat, on_delete=models.DO_NOTHING, null=True, blank=True)
+    village = models.ForeignKey(MasterVillage, on_delete=models.DO_NOTHING, null=True, blank=True)
+
+    # Transition Details
+    TRANSITION_CHOICES = [
+        ("FALSE_TO_TRUE", "False -> True (Became PLD)"),
+        ("TRUE_TO_FALSE", "True -> False (Removed from PLD)"),
+    ]
+    previous_pld_status = models.BooleanField()
+    new_pld_status = models.BooleanField()
+    transition_type = models.CharField(max_length=20, choices=TRANSITION_CHOICES, db_index=True)
+    transitioned_at = models.DateTimeField(default=timezone.now, db_index=True)
+    lokos_member_updated_date = models.CharField(max_length=50, null=True, blank=True)
+
+    # All 3 Occupations Snapshot at Time of Transition
+    pri_occupation = models.CharField(max_length=255, null=True, blank=True)
+    sec_occupation = models.CharField(max_length=255, null=True, blank=True)
+    tert_occupation = models.CharField(max_length=255, null=True, blank=True)
+
+    # Previous Occupations (Optional audit comparison)
+    prev_pri_occupation = models.CharField(max_length=255, null=True, blank=True)
+    prev_sec_occupation = models.CharField(max_length=255, null=True, blank=True)
+    prev_tert_occupation = models.CharField(max_length=255, null=True, blank=True)
+
+    # Distinguishes first-ever backfill from genuine live transitions
+    is_initial_sync = models.BooleanField(default=False, db_index=True)
+
+    class Meta:
+        db_table = "tms_beneficiary_pld_transition_log"
+        managed = True
+        ordering = ["-transitioned_at"]
+        indexes = [
+            models.Index(fields=["lokos_member_code", "transitioned_at"]),
+            models.Index(fields=["transition_type", "transitioned_at"]),
+            models.Index(fields=["district", "block", "transitioned_at"]),
+            models.Index(fields=["is_initial_sync", "transition_type"]),
+        ]        

@@ -1,6 +1,7 @@
 import logging
 from django.db import transaction
 from django.db.models import Q
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -333,6 +334,7 @@ class CreateBulkTrainingRequestOneShotAPIView(APIView):
 
         created_requests_summary = []
         skipped_sequential_plans = []
+        shg_codes_to_enqueue = set()
 
         try:
             # =================================================================
@@ -452,6 +454,10 @@ class CreateBulkTrainingRequestOneShotAPIView(APIView):
                             ]
                             TRBeneficiary.objects.bulk_create(beneficiary_objs)
                             created_participants_count = len(beneficiary_objs)
+                            for b_obj in beneficiary_objs:
+                                code_clean = (b_obj.lokos_shg_code or "").strip()
+                                if code_clean:
+                                    shg_codes_to_enqueue.add(code_clean)
 
                         elif t_type == "TRAINER":
                             trainer_objs = []
@@ -508,6 +514,41 @@ class CreateBulkTrainingRequestOneShotAPIView(APIView):
                             "skipped_participants_count": len(skipped_for_plan),
                             "skipped_participants": skipped_for_plan,
                         })
+
+                # Enqueue / bump involved SHG codes to Priority 1 PENDING for LokOS Sync
+                if shg_codes_to_enqueue:
+                    existing_codes = set(
+                        LokosSHGSyncTracker.objects.filter(
+                            lokos_shg_code__in=shg_codes_to_enqueue
+                        ).values_list("lokos_shg_code", flat=True)
+                    )
+                    new_codes = shg_codes_to_enqueue - existing_codes
+                    if new_codes:
+                        LokosSHGSyncTracker.objects.bulk_create(
+                            [
+                                LokosSHGSyncTracker(
+                                    lokos_shg_code=code,
+                                    sync_status="PENDING",
+                                    priority=1,
+                                    created_by=request_user,
+                                    is_active=True,
+                                )
+                                for code in new_codes
+                            ],
+                            ignore_conflicts=True,
+                        )
+                    if existing_codes:
+                        LokosSHGSyncTracker.objects.filter(
+                            lokos_shg_code__in=existing_codes
+                        ).update(
+                            sync_status="PENDING",
+                            priority=1,
+                            next_retry_at=None,
+                            retry_count=0,
+                            is_active=True,
+                            updated_by=request_user,
+                            updated_at=timezone.now(),
+                        )
 
             return Response(
                 {
