@@ -74,6 +74,9 @@ from TMS.api.TPlanSequence.delete import DeleteTrainingPlanSequenceAPIView
 # Batch History Creation APi
 from TMS.api.BatchHistory_v1.views import *
 
+# Trained Particiapants Report API
+from TMS.api.TrainedParticipantsReport.views import TrainedParticipantsReportAPIView
+
 router = DefaultRouter()
 
 # Masters
@@ -536,5 +539,12 @@ urlpatterns = [
         "list-batch-history/",
         BatchHistoryListAPIView.as_view(),
         name="batch-history-list",
-    )
+    ),
+
+    # Reporting Section APIs
+    path(
+        "tms-reports/trained-participants/",
+        TrainedParticipantsReportAPIView.as_view(),
+        name="trained-participants-report",
+    ),
 ]

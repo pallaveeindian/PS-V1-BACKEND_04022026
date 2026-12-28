@@ -366,21 +366,9 @@ class MasterTrainer(SoftDeleteMixin):
     branch_name = models.CharField("Branch Name", max_length=200, blank=True, null=True)
     bank_name = models.CharField("Bank Name", max_length=200, blank=True, null=True)
 
-    DESIGNATION_CHOICES = [
-        ('BRP', 'BRP'),
-        ('DRP', 'DRP'),
-        ('SRP', 'SRP'),
-        ('NRP', 'NRP'),
-        ('TSA', 'TSA'),
-        ('BMMU', 'BMMU'),
-        ('DMMU', 'DMMU'),
-        ('SMMU', 'SMMU'),
-        ('Gender CRP', 'Gender CRP'),
-    ]
     designation = models.CharField(
         "Designation",
-        max_length=10,
-        choices=DESIGNATION_CHOICES,
+        max_length=255,
         blank=True,
         null=True,
         db_index=True,
