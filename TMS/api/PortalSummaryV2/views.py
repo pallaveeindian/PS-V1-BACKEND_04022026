@@ -711,6 +711,10 @@ class PortalSummaryReportAPIView(APIView):
             )
 
         base_trained_qs = BeneficiaryAttendanceSummary.objects.filter(
+            Q(batch_beneficiary__is_active=True)
+            | Q(batch_trainer__is_active=True)
+            | Q(batch_staff__is_active=True),
+            batch_master_trainer__isnull=True,
             is_active=True,
             is_successful=True,
             batch__is_active=True,
