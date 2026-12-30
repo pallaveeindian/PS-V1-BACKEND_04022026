@@ -75,7 +75,13 @@ from TMS.api.TPlanSequence.delete import DeleteTrainingPlanSequenceAPIView
 from TMS.api.BatchHistory_v1.views import *
 
 # Trained Particiapants Report API
-from TMS.api.TrainedParticipantsReport.views import TrainedParticipantsReportAPIView
+from TMS.api.TrainedParticipantsReport.views import (
+    TrainedParticipantsExportDownloadAPIView,
+    TrainedParticipantsExportStartAPIView,
+    TrainedParticipantsExportStatusAPIView,
+    TrainedParticipantsExportStreamAPIView,
+    TrainedParticipantsReportAPIView,
+)
 
 # BMS Lokos Sync service
 from TMS.api.LokosBeneficiarySync.views import LokosOnDemandSHGSyncAPIView
@@ -546,12 +552,39 @@ urlpatterns = [
     ),
 
     # Reporting Section APIs
+    # Trained/Dropout Participants Report API
     path(
         "tms-reports/trained-participants/",
         TrainedParticipantsReportAPIView.as_view(),
-        name="trained-participants-report",
+        name="tms-trained-participants-report",
     ),
-
+    path(
+        "tms-reports/trained-participants/export/start/",
+        TrainedParticipantsExportStartAPIView.as_view(),
+        name="tms-trained-participants-export-start",
+    ),
+    path(
+        "tms-reports/trained-participants/export/status/<str:job_id>/",
+        TrainedParticipantsExportStatusAPIView.as_view(),
+        name="tms-trained-participants-export-status",
+    ),
+    path(
+        "tms-reports/trained-participants/export/stream/<str:job_id>/",
+        TrainedParticipantsExportStreamAPIView.as_view(),
+        name="tms-trained-participants-export-stream",
+    ),
+    path(
+        "tms-reports/trained-participants/export/download/<str:job_id>/",
+        TrainedParticipantsExportDownloadAPIView.as_view(),
+        name="tms-trained-participants-export-download",
+    ),
+    # LokOS PLD Transition Report API
+    path(
+        "tms-reports/pld-transitions/",
+        PLDTransitionReportAPIView.as_view(),
+        name="tms-pld-transition-report",
+    ),  
+    
     # BMS Lokos Sync service
     path(
         "lokos-sync/shg/",
@@ -562,10 +595,5 @@ urlpatterns = [
         "lokos-sync/status/",
         LokosSyncHealthStatusAPIView.as_view(),
         name="tms-lokos-sync-health-status",
-    ),
-    path(
-        "tms-reports/pld-transitions/",
-        PLDTransitionReportAPIView.as_view(),
-        name="tms-pld-transition-report",
-    ),    
+    ),  
 ]

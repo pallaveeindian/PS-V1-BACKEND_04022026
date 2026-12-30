@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import random
+import threading
 import time
 
 import requests
@@ -188,7 +189,9 @@ def build_lokos_session():
     return session
 
 
-def fetch_shg_from_lokos(session, shg_code, max_retries=3, timeout=(10, 30)):
+def fetch_shg_from_lokos(
+    session, shg_code, max_retries=3, timeout=(5, 15), stop_event=None
+):
     """
     Fetches a single SHG JSON from API Setu with dynamic `ts` and exponential backoff.
     Returns tuple: (status_str, payload_or_none, error_or_none)
@@ -196,6 +199,9 @@ def fetch_shg_from_lokos(session, shg_code, max_retries=3, timeout=(10, 30)):
     """
     last_error = None
     for attempt in range(1, max_retries + 1):
+        if stop_event is not None and stop_event.is_set():
+            return ("FAILED", None, "Cancelled by user interrupt.")
+
         params = {
             "shg_code": shg_code,
             "ts": str(int(time.time() * 1000)),
@@ -215,7 +221,11 @@ def fetch_shg_from_lokos(session, shg_code, max_retries=3, timeout=(10, 30)):
                         if (retry_after and str(retry_after).isdigit())
                         else min(15.0, (1.5 ** attempt) + random.uniform(0.2, 0.8))
                     )
-                    time.sleep(wait_sec)
+                    if stop_event is not None:
+                        if stop_event.wait(wait_sec):
+                            return ("FAILED", None, "Cancelled by user interrupt.")
+                    else:
+                        time.sleep(wait_sec)
                     continue
                 return ("FAILED", None, last_error)
 
@@ -237,7 +247,11 @@ def fetch_shg_from_lokos(session, shg_code, max_retries=3, timeout=(10, 30)):
             last_error = str(exc)
             if attempt < max_retries:
                 wait_sec = min(15.0, (1.5 ** attempt) + random.uniform(0.2, 0.8))
-                time.sleep(wait_sec)
+                if stop_event is not None:
+                    if stop_event.wait(wait_sec):
+                        return ("FAILED", None, "Cancelled by user interrupt.")
+                else:
+                    time.sleep(wait_sec)
             else:
                 return ("FAILED", None, last_error)
 
@@ -569,6 +583,8 @@ def sync_shg_codes_batch(
     cooldown_minutes=10,
     max_workers=6,
     max_retries=3,
+    timeout=(5, 15),
+    on_progress=None,
     by_user=None,
 ):
     """
@@ -655,44 +671,72 @@ def sync_shg_codes_batch(
     if not due_codes:
         return results
 
-    # 2. Fetch due SHGs in parallel (HTTP I/O only — zero ORM calls in worker threads)
-    fetched_map = {}
-    session = build_lokos_session()
-    try:
-        worker_count = max(1, min(max_workers, len(due_codes)))
-        with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            future_to_code = {
-                executor.submit(
-                    fetch_shg_from_lokos,
-                    session,
-                    code,
-                    max_retries,
-                ): code
-                for code in due_codes
-            }
-            for future in as_completed(future_to_code):
-                code = future_to_code[future]
-                try:
-                    fetched_map[code] = future.result()
-                except Exception as exc:
-                    fetched_map[code] = ("FAILED", None, str(exc))
-    finally:
-        session.close()
+    # 2. Fetch in parallel (thread-local HTTP sessions) & commit immediately on main thread
+    thread_local = threading.local()
+    created_sessions = []
+    sessions_lock = threading.Lock()
+    stop_event = threading.Event()
 
-    # 3. Commit updates sequentially on main thread (safe single DB connection)
-    for code in due_codes:
-        fetch_status, payload, fetch_error = fetched_map.get(
-            code, ("FAILED", None, "Missing fetch result")
+    def _worker_fetch(code):
+        if stop_event.is_set():
+            return ("FAILED", None, "Cancelled by user interrupt.")
+        sess = getattr(thread_local, "session", None)
+        if sess is None:
+            sess = build_lokos_session()
+            thread_local.session = sess
+            with sessions_lock:
+                created_sessions.append(sess)
+        return fetch_shg_from_lokos(
+            sess,
+            code,
+            max_retries=max_retries,
+            timeout=timeout,
+            stop_event=stop_event,
         )
-        res = apply_shg_payload_to_db(
-            shg_code=code,
-            tracker=existing_trackers[code],
-            fetch_status=fetch_status,
-            shg_payload=payload,
-            fetch_error=fetch_error,
-            force=force,
-            by_user=by_user,
-        )
-        results.append(res)
+
+    worker_count = max(1, min(max_workers, len(due_codes)))
+    total_due = len(due_codes)
+    completed_count = 0
+    executor = ThreadPoolExecutor(max_workers=worker_count)
+
+    try:
+        future_to_code = {
+            executor.submit(_worker_fetch, code): code for code in due_codes
+        }
+        for future in as_completed(future_to_code):
+            code = future_to_code[future]
+            try:
+                fetch_status, payload, fetch_error = future.result()
+            except Exception as exc:
+                fetch_status, payload, fetch_error = ("FAILED", None, str(exc))
+
+            # Main-thread atomic DB commit as each SHG completes (single DB connection)
+            res = apply_shg_payload_to_db(
+                shg_code=code,
+                tracker=existing_trackers[code],
+                fetch_status=fetch_status,
+                shg_payload=payload,
+                fetch_error=fetch_error,
+                force=force,
+                by_user=by_user,
+            )
+            results.append(res)
+            completed_count += 1
+
+            if on_progress is not None:
+                on_progress(completed_count, total_due, res)
+    except KeyboardInterrupt:
+        stop_event.set()
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
+    finally:
+        stop_event.set()
+        for sess in created_sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     return results

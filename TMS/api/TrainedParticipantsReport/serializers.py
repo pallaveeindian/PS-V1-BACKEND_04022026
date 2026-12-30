@@ -26,6 +26,21 @@ def _parse_int_list(value, field_name):
     return result
 
 
+BATCH_STATUS_FILTER_CHOICES = (
+    ("total_batch", "Total Enrolled Participants (All Non-Draft Batches)"),
+    ("scheduled_batch", "Participants in Scheduled Batches"),
+    ("pending_batch", "Participants in Pending Batches"),
+    ("ongoing_batch", "Participants in Ongoing Batches"),
+    ("completed_batch", "Participants in Completed Batches"),
+    ("review_batch", "Participants in Review Batches"),
+    ("closed_batch", "Participants in Closed Batches"),
+    ("rejected_batch", "Participants in Rejected Batches"),
+    ("total_completed_batch", "Participants in Completed + Review + Closed Batches"),
+    ("trained", "Trained Participants Only"),
+    ("dropout", "Dropout Participants Only"),
+)
+
+
 class TrainedParticipantsQuerySerializer(serializers.Serializer):
     PARTICIPANT_TYPE_CHOICES = (
         ("BENEFICIARY", "Beneficiary"),
@@ -52,8 +67,26 @@ class TrainedParticipantsQuerySerializer(serializers.Serializer):
         },
     )
 
-    # Mode Toggle (Default: Trained only; True: Dropouts only)
+    # Mode / Batch Status Filters
+    # Default (none passed) -> trained
+    # dropout=true -> dropout
+    # enrolled=true -> total_batch (all enrolled participants in non-DRAFT batches)
+    # batch_status -> any of BATCH_STATUS_FILTER_CHOICES
     dropout = serializers.BooleanField(required=False, default=False)
+    enrolled = serializers.BooleanField(required=False, default=False)
+    batch_status = serializers.ChoiceField(
+        required=False,
+        allow_blank=True,
+        default="",
+        choices=BATCH_STATUS_FILTER_CHOICES,
+        error_messages={
+            "invalid_choice": (
+                "Invalid 'batch_status'. Allowed values: total_batch, scheduled_batch, "
+                "pending_batch, ongoing_batch, completed_batch, review_batch, "
+                "closed_batch, rejected_batch, total_completed_batch, trained, dropout."
+            )
+        },
+    )
 
     # Geographic Filters (single ID or comma-separated IDs)
     mandals = serializers.CharField(required=False, allow_blank=True, default="")
@@ -95,11 +128,12 @@ class TrainedParticipantsQuerySerializer(serializers.Serializer):
     export = serializers.CharField(required=False, allow_blank=True, default="")
 
     def to_internal_value(self, data):
-        # Support common query param aliases seamlessly
         mutable = {}
         for k in data.keys():
             vals = data.getlist(k) if hasattr(data, "getlist") else [data[k]]
-            mutable[k] = ",".join(str(v) for v in vals if v is not None and str(v) != "")
+            mutable[k] = ",".join(
+                str(v) for v in vals if v is not None and str(v) != ""
+            )
 
         alias_map = {
             "mandal": "mandals",
@@ -113,6 +147,10 @@ class TrainedParticipantsQuerySerializer(serializers.Serializer):
             "training_plan_id": "training_plan",
             "level_of_training": "training_plan_level",
             "plan_level": "training_plan_level",
+            "status_filter": "batch_status",
+            "batch_status_filter": "batch_status",
+            "enrolled_only": "enrolled",
+            "all_enrolled": "enrolled",
         }
         for alias, canonical in alias_map.items():
             if alias in mutable and not mutable.get(canonical):
@@ -122,6 +160,8 @@ class TrainedParticipantsQuerySerializer(serializers.Serializer):
             mutable["participant_type"] = mutable["participant_type"].strip().upper()
         if mutable.get("financial_year"):
             mutable["financial_year"] = mutable["financial_year"].strip()
+        if mutable.get("batch_status"):
+            mutable["batch_status"] = mutable["batch_status"].strip().lower()
 
         return super().to_internal_value(mutable)
 
@@ -152,6 +192,18 @@ class TrainedParticipantsQuerySerializer(serializers.Serializer):
             attrs.get("training_plan_level")
         )
 
+        # Resolve Effective Participant Filter Mode
+        # Priority: explicit batch_status > enrolled=true > dropout=true > trained (default)
+        explicit_bs = (attrs.get("batch_status") or "").strip().lower()
+        if explicit_bs:
+            attrs["effective_mode"] = explicit_bs
+        elif attrs.get("enrolled"):
+            attrs["effective_mode"] = "total_batch"
+        elif attrs.get("dropout"):
+            attrs["effective_mode"] = "dropout"
+        else:
+            attrs["effective_mode"] = "trained"
+
         # Parse page_size: integer OR "ALL" / "MAX"
         raw_ps = str(attrs.get("page_size") or "25").strip().upper()
         if raw_ps in ("ALL", "MAX"):
@@ -160,15 +212,14 @@ class TrainedParticipantsQuerySerializer(serializers.Serializer):
         else:
             if not raw_ps.isdigit() or int(raw_ps) < 1:
                 raise serializers.ValidationError(
-                    {
-                        "page_size": "Must be a positive integer or 'ALL'."
-                    }
+                    {"page_size": "Must be a positive integer or 'ALL'."}
                 )
             attrs["page_size_all"] = False
             attrs["page_size_int"] = int(raw_ps)
 
         # Parse export toggle
         raw_export = str(attrs.get("export") or "").strip().lower()
+        attrs["is_async_export"] = raw_export in ("async", "job", "background")
         attrs["is_excel_export"] = raw_export in ("1", "true", "yes", "excel", "xlsx")
 
         return attrs

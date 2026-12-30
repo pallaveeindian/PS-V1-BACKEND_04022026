@@ -53,6 +53,12 @@ class Command(BaseCommand):
             help="Per-request HTTP retries on 429/5xx/timeout (default: 3).",
         )
         parser.add_argument(
+            "--timeout",
+            type=int,
+            default=15,
+            help="HTTP read timeout in seconds per LokOS API call (default: 15).",
+        )
+        parser.add_argument(
             "--shg-code",
             type=str,
             default=None,
@@ -143,6 +149,7 @@ class Command(BaseCommand):
         ttl_hours = max(1, options["ttl_hours"])
         max_retries = max(1, options["max_retries"])
         http_retries = max(1, options["http_retries"])
+        read_timeout = max(3, options["timeout"])
         single_shg = (options.get("shg_code") or "").strip()
         seed_only = bool(options["seed_only"])
         force = bool(options["force"])
@@ -234,6 +241,22 @@ class Command(BaseCommand):
             )
             return
 
+        self.stdout.write(
+            f"  Selected {len(due_codes)} due SHG(s). Starting LokOS fetch "
+            f"(workers={workers}, timeout={read_timeout}s)..."
+        )
+        self.stdout.flush()
+
+        def _print_progress(done_idx, total_due, res):
+            err_part = f" | error={res['error']}" if res.get("error") else ""
+            self.stdout.write(
+                f"  [{done_idx}/{total_due}] SHG {res['lokos_shg_code']} -> {res['status']} "
+                f"| matched={res.get('beneficiaries_matched', 0)} "
+                f"| updated={res.get('beneficiaries_updated', 0)} "
+                f"| pld_flips={res.get('pld_transitions_logged', 0)}{err_part}"
+            )
+            self.stdout.flush()
+
         # 3. Execute Parallel Fetch + Main-Thread Atomic DB Commit
         results = sync_shg_codes_batch(
             due_codes,
@@ -241,6 +264,8 @@ class Command(BaseCommand):
             cooldown_minutes=0,
             max_workers=workers,
             max_retries=http_retries,
+            timeout=(5, read_timeout),
+            on_progress=_print_progress,
         )
 
         counts = {

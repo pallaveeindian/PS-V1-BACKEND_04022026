@@ -296,7 +296,8 @@ class CreateBulkTrainingRequestOneShotAPIView(APIView):
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
         tr_list_data = serializer.validated_data["training_requests"]
-        request_user = request.user if getattr(request.user, "is_authenticated", False) else None
+        og_req_user = request.user if getattr(request.user, "is_authenticated", False) else None
+        request_user = MasterUser.objects.filter(username=og_req_user.username).first() if og_req_user else None
 
         # =================================================================
         # PRE-TRANSACTION CHECK (BASE PLAN):
