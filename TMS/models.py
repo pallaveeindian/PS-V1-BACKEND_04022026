@@ -191,6 +191,53 @@ class TrainingPlan(SoftDeleteMixin):
         return self.training_name or str(self.id)
 
 # ----------------------------
+# Training Plan Recurring Sequences (Modular Steps)
+# ----------------------------
+
+class TrainingPlanSequence(SoftDeleteMixin):
+    """
+    Tracks sequential multi-module relationships between TrainingPlans 
+    (e.g., Samuh Sakhi M1 -> M2 -> M3 -> M4).
+    """
+    id = models.BigAutoField(primary_key=True)
+    
+    # The parent or primary chain identifier (groups sequences together, e.g., 'Samuh Sakhi Training')
+    sequence_group_name = models.CharField(max_length=255, db_index=True)
+    
+    # The current training plan step
+    training_plan = models.ForeignKey(
+        TrainingPlan, on_delete=models.CASCADE, related_name='sequence_steps'
+    )
+    
+    # Sequential ordering step number (1, 2, 3, 4...)
+    step_order = models.PositiveIntegerField(default=1)
+    
+    # Pointer to the next logical training plan in the sequence
+    next_training_plan = models.ForeignKey(
+        TrainingPlan, on_delete=models.SET_NULL, null=True, blank=True, related_name='previous_steps'
+    )
+
+    class Meta:
+        db_table = 'tms_trainingplansequence'
+        managed = True
+        ordering = ['sequence_group_name', 'step_order']
+        constraints = [
+            UniqueConstraint(
+                fields=['sequence_group_name', 'training_plan'],
+                condition=Q(is_active=True),
+                name='unique_active_plan_in_sequence'
+            )
+        ]
+        indexes = [
+            models.Index(fields=['sequence_group_name', 'step_order']),
+            models.Index(fields=['training_plan']),
+        ]
+
+    def __str__(self):
+        plan_name = getattr(self.training_plan, 'training_name', f"Plan-{self.training_plan_id}")
+        return f"{self.sequence_group_name} [Step {self.step_order}]: {plan_name}"
+
+# ----------------------------
 # Staff Profiles
 # ----------------------------
 
@@ -273,7 +320,7 @@ class MasterTrainer(SoftDeleteMixin):
     profile_picture = models.ImageField(upload_to='trainer_pfps/', blank=True, null=True)
     date_of_birth = models.DateField(blank=True, null=True)
     mobile_no = models.CharField(
-        "Mobile No.", max_length=20, blank=True, null=True, db_index=True
+        "Mobile No.", max_length=20, blank=True, null=True, db_index=True, unique=True
     )
     aadhaar_no = models.CharField("Aadhaar No", max_length=20, blank=True, null=True)
 
@@ -319,15 +366,9 @@ class MasterTrainer(SoftDeleteMixin):
     branch_name = models.CharField("Branch Name", max_length=200, blank=True, null=True)
     bank_name = models.CharField("Bank Name", max_length=200, blank=True, null=True)
 
-    DESIGNATION_CHOICES = [
-        ('BRP', 'BRP'),
-        ('DRP', 'DRP'),
-        ('SRP', 'SRP'),
-    ]
     designation = models.CharField(
         "Designation",
-        max_length=3,
-        choices=DESIGNATION_CHOICES,
+        max_length=255,
         blank=True,
         null=True,
         db_index=True,
@@ -458,6 +499,8 @@ class TrainingPartnerBank(SoftDeleteMixin):
     bank_branch = models.CharField("Branch", max_length=255, blank=True, null=True)
     bank_ifsc = models.CharField("IFSC / Routing", max_length=32, blank=True, null=True)
     bank_account_number = models.CharField("Account Number", max_length=64, blank=True, null=True)
+    gstin = models.CharField("GSTIN", max_length=64, blank=True, null=True)
+    pan = models.CharField("PAN", max_length=64, blank=True, null=True)
 
     class Meta:
         db_table = 'tms_tpbanks'
@@ -921,12 +964,19 @@ class TRBeneficiary(SoftDeleteMixin):
         MasterVillage, on_delete=models.DO_NOTHING, blank=True, null=True
     )
 
+    pri_occupation = models.CharField(max_length=255, null=True, blank=True)
+    sec_occupation = models.CharField(max_length=255, null=True, blank=True)
+    tert_occupation = models.CharField(max_length=255, null=True, blank=True)
+
     remarks = models.TextField(blank=True, null=True)
     attended = models.BooleanField(default=False)
     is_replaced = models.BooleanField(default=False)
     registered_on = models.DateTimeField(auto_now_add=True)
 
     CB_selected = models.BooleanField(default=False)
+
+    # LOKOS Sync Tracking timestamp (for incremental updates)
+    last_lokos_synced_at = models.DateTimeField(null=True,blank=True)
 
     class Meta:
         db_table = 'tms_trbeneficiary'
@@ -935,6 +985,13 @@ class TRBeneficiary(SoftDeleteMixin):
             models.Index(fields=['training']),
             models.Index(fields=['lokos_shg_code']),
             models.Index(fields=['lokos_member_code']),
+
+            # Composite index for optimized SHG-wise member lookups
+            models.Index(
+                fields=['lokos_shg_code', 'lokos_member_code'],
+                name='idx_trb_shg_member'
+            ),
+
             models.Index(fields=['pld_status']),
             models.Index(fields=['district']),
             models.Index(fields=['block']),
@@ -1148,68 +1205,105 @@ class Batch(SoftDeleteMixin):
     time_of_training = models.CharField(max_length=255, blank=True, null=True)
     is_achievement_counted = models.BooleanField(default=False)
     financial_year = models.CharField("Financial year", max_length=9, null=True, blank=True)
+    includes_lateral_entries = models.BooleanField(default=False)
 
     def save(self, *args, **kwargs):
         if not self.code:
-            # 1. Extract Financial Year Short Code (e.g., '2026-27' -> '26')
-            fy_code = "XX"
-            if self.financial_year and len(self.financial_year) >= 4:
-                # Take the last two digits of the starting year (e.g., "2026" -> "26")
-                fy_code = self.financial_year[2:4]
+            # 1. Normalize Batch Metadata
+            level = (self.level or "BLOCK").strip().upper()
+            batch_type = (self.batch_type or "SEPARATE").strip().upper()
+            participant_type = (self.participant_type or "BENEFICIARY").strip().upper()
 
-            # 2. Extract District Short Name
-            district = "XXX"
-            if self.district:
-                district = self.district.district_short_name_en or "XXX"
+            self.level = level
+            self.batch_type = batch_type
 
-            # 3. Extract Training Partner Short Name
-            tp = "XXX"
-            if self.partner:
-                tp = self.partner.tp_short_name or "XXX"
+            # 2. Strict Pre-Generation Validation (Error Reporting)
+            if not self.financial_year or len(str(self.financial_year).strip()) < 4:
+                raise ValueError(
+                    f"Batch code generation failed: Invalid or missing financial_year '{self.financial_year}'."
+                )
 
-            # 4. Extract Plan ID
-            plan_id = 0
-            if self.training_plan:
-                plan_id = self.training_plan.id or 0
+            if not self.training_plan_id:
+                raise ValueError(
+                    "Batch code generation failed: 'training_plan' is required."
+                )
 
-            # 5. Determine Logic Path based on Block and Batch Type
-            if not self.block:
-                # If No Block is given (District Level without specific block)
-                prefix = f"{fy_code}-UP-{district}-{tp}-{plan_id}"
-            if not self.district:
-                # If No District is given (STATE Level without specific district)
-                prefix = f"{fy_code}-UP-STATE-{tp}-{plan_id}"
-            elif self.batch_type == 'COMBINED':
-                # If Combined Batch (Has block but is combined)
-                prefix = f"{fy_code}-{district}-COMB-{tp}-{plan_id}"
+            if not self.partner_id:
+                raise ValueError(
+                    "Batch code generation failed: 'partner' is missing and could not be resolved from centre or user."
+                )
+
+            # 3. Extract Base Code Tokens
+            fy_code = str(self.financial_year).strip()[2:4]
+            tp = (getattr(self.partner, "tp_short_name", None) or "XXX").strip()
+            plan_id = self.training_plan_id
+
+            # 4. Determine Prefix Strictly by Level & Batch Type
+            if level == "STATE":
+                if self.district:
+                    district = (getattr(self.district, "district_short_name_en", None) or "XXX").strip()
+                    prefix = f"{fy_code}-UP-{district}-{tp}-{plan_id}"
+                else:
+                    prefix = f"{fy_code}-UP-STATE-{tp}-{plan_id}"
+
+            elif level == "DISTRICT":
+                if not self.district:
+                    raise ValueError(
+                        "Batch code generation failed: 'district' is required for a DISTRICT-level batch."
+                    )
+                district = (getattr(self.district, "district_short_name_en", None) or "XXX").strip()
+                if batch_type == "COMBINED":
+                    prefix = f"{fy_code}-{district}-COMB-{tp}-{plan_id}"
+                else:
+                    prefix = f"{fy_code}-UP-{district}-{tp}-{plan_id}"
+
+            elif level == "BLOCK":
+                if not self.district:
+                    raise ValueError(
+                        "Batch code generation failed: 'district' is missing for a BLOCK-level batch (blocked fallback to STATE code)."
+                    )
+                district = (getattr(self.district, "district_short_name_en", None) or "XXX").strip()
+
+                if batch_type == "COMBINED":
+                    prefix = f"{fy_code}-{district}-COMB-{tp}-{plan_id}"
+                elif self.block:
+                    block_name = (
+                        getattr(self.block, "block_name_local", None)
+                        or "XXX"
+                    ).strip()
+                    prefix = f"{fy_code}-{district}-{block_name}-{tp}-{plan_id}"
+                elif participant_type in ["TRAINER", "STAFF"]:
+                    # Trainer/Staff separate batches may not have a block assigned
+                    prefix = f"{fy_code}-UP-{district}-{tp}-{plan_id}"
+                else:
+                    raise ValueError(
+                        "Batch code generation failed: 'block' is required for a SEPARATE BLOCK-level BENEFICIARY batch."
+                    )
             else:
-                # If Separate Batch (Has block and is separate)
-                block_name = self.block.block_name_local or "XXX"
-                prefix = f"{fy_code}-{district}-{block_name}-{tp}-{plan_id}"
+                raise ValueError(
+                    f"Batch code generation failed: Unsupported batch level '{level}'."
+                )
 
-            # 6. Sequence Generation with Race-Condition Protection
+            # 5. Sequence Generation with Race-Condition & Prefix-Collision Protection
+            prefix_with_sep = f"{prefix}-"
             with transaction.atomic():
-                # Extract the base prefix without the financial year to ensure the sequence 
-                # continues correctly even if the year prefix format changed slightly.
-                # However, since you want sequence to be unique per prefix, we filter by the EXACT prefix.
-                last_batch = Batch.objects.select_for_update().filter(
-                    code__startswith=prefix
-                ).aggregate(max_seq=Max("code"))
+                last_batch = (
+                    Batch.objects.select_for_update()
+                    .filter(code__startswith=prefix_with_sep)
+                    .aggregate(max_seq=Max("code"))
+                )
 
                 last_code = last_batch["max_seq"]
+                last_seq = 0
 
                 if last_code:
                     try:
-                        # Split by hyphen and take the last part (the sequence)
-                        parts = last_code.split("-")
-                        last_seq = int(parts[-1])
+                        last_seq = int(last_code.rsplit("-", 1)[-1])
                     except (ValueError, IndexError):
                         last_seq = 0
-                else:
-                    last_seq = 0
 
                 new_seq = str(last_seq + 1).zfill(4)
-                self.code = f"{prefix}-{new_seq}"
+                self.code = f"{prefix_with_sep}{new_seq}"
 
         super(Batch, self).save(*args, **kwargs)
 
@@ -1290,6 +1384,7 @@ class BatchBeneficiary(SoftDeleteMixin):
     registered_on = models.DateTimeField(auto_now_add=True)
     attended = models.BooleanField(default=False)
     is_replaced = models.BooleanField(default=False)
+    is_lateral = models.BooleanField(default=False)
 
     class Meta:
         db_table = 'tms_batchbeneficiary'
@@ -1321,6 +1416,7 @@ class BatchTrainer(SoftDeleteMixin):
     registered_on = models.DateTimeField(auto_now_add=True)
     attended = models.BooleanField(default=False)
     is_replaced = models.BooleanField(default=False)
+    is_lateral = models.BooleanField(default=False)
 
     class Meta:
         db_table = 'tms_batchtrainer'
@@ -1352,6 +1448,7 @@ class BatchStaff(SoftDeleteMixin):
     registered_on = models.DateTimeField(auto_now_add=True)
     attended = models.BooleanField(default=False)
     is_replaced = models.BooleanField(default=False)
+    is_lateral = models.BooleanField(default=False)
 
     class Meta:
         db_table = 'tms_batchstaff'
@@ -2010,3 +2107,260 @@ class LearningMaterial(SoftDeleteMixin):
 
     def __str__(self):
         return self.title or f"LearningMaterial-{self.id}"
+
+# ----------------------------
+# Portal Summary Nightly Snapshot
+# ----------------------------
+
+class TMSPortalSummary(SoftDeleteMixin):
+    """
+    Stores daily midnight snapshots of the TMS Portal Summary Report at
+    STATE, DISTRICT, and BLOCK levels—both overall (training_plan=None)
+    and per TrainingPlan.
+    """
+
+    SCOPE_LEVEL_CHOICES = [
+        ("STATE", "State"),
+        ("DISTRICT", "District"),
+        ("BLOCK", "Block"),
+    ]
+
+    id = models.BigAutoField(primary_key=True)
+    snapshot_date = models.DateField(db_index=True)
+    financial_year = models.CharField("Financial year", max_length=9, db_index=True)
+    scope_level = models.CharField(
+        max_length=16, choices=SCOPE_LEVEL_CHOICES, db_index=True
+    )
+
+    # Deterministic unique key (prevents MySQL duplicate rows when FK columns are NULL)
+    # Format: "{YYYY-MM-DD}|{FY}|{SCOPE}|D{district_id or 0}|B{block_id or 0}|P{plan_id or 0}"
+    snapshot_key = models.CharField(max_length=128, unique=True, db_index=True, default="")
+
+    # Geoscope References
+    district = models.ForeignKey(
+        MasterDistrict,
+        on_delete=models.DO_NOTHING,
+        null=True,
+        blank=True,
+        related_name="tms_portal_summaries",
+    )
+    district_name = models.CharField(max_length=255, null=True, blank=True)
+
+    block = models.ForeignKey(
+        MasterBlock,
+        on_delete=models.DO_NOTHING,
+        null=True,
+        blank=True,
+        related_name="tms_portal_summaries",
+    )
+    block_name = models.CharField(max_length=255, null=True, blank=True)
+    block_name_local = models.CharField(max_length=255, null=True, blank=True)
+
+    # Theme & Training Plan References (NULL = All Plans overall snapshot)
+    theme = models.ForeignKey(
+        TrainingTheme,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="tms_portal_summaries",
+    )
+    theme_name = models.CharField(max_length=200, null=True, blank=True)
+
+    training_plan = models.ForeignKey(
+        TrainingPlan,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="tms_portal_summaries",
+    )
+    training_plan_name = models.CharField(max_length=255, null=True, blank=True)
+
+    # ---------------------------------------------------------
+    # Batch Counts (Columns 1 - 14)
+    # ---------------------------------------------------------
+    total_batches_created = models.PositiveIntegerField(default=0)
+    scheduled_batches = models.PositiveIntegerField(default=0)
+    batches_pending_at_dmm = models.PositiveIntegerField(default=0)
+    ongoing_batches = models.PositiveIntegerField(default=0)
+    completed_batches = models.PositiveIntegerField(default=0)
+    completed_batches_for_verification = models.PositiveIntegerField(default=0)
+    completed_batch_closed = models.PositiveIntegerField(default=0)
+    batches_rejected_by_dmm = models.PositiveIntegerField(default=0)
+    total_batches_completed = models.PositiveIntegerField(default=0)
+
+    participants_trained = models.PositiveIntegerField(default=0)
+    participants_dropout = models.PositiveIntegerField(default=0)
+    total_target = models.BigIntegerField(default=0)
+    participants_onboarded = models.PositiveIntegerField(default=0)
+    participants_enrolled_in_batches = models.PositiveIntegerField(default=0)
+    remaining_participants_for_enrollment = models.PositiveIntegerField(default=0)
+    achievement_percentage = models.DecimalField(
+        max_digits=9, decimal_places=2, default=0.00
+    )
+
+    # ---------------------------------------------------------
+    # Participant Counts by Batch Status (Columns 1 - 9)
+    # ---------------------------------------------------------
+    pax_total_batches_created = models.PositiveIntegerField(default=0)
+    pax_scheduled_batches = models.PositiveIntegerField(default=0)
+    pax_batches_pending_at_dmm = models.PositiveIntegerField(default=0)
+    pax_ongoing_batches = models.PositiveIntegerField(default=0)
+    pax_completed_batches = models.PositiveIntegerField(default=0)
+    pax_completed_batches_for_verification = models.PositiveIntegerField(default=0)
+    pax_completed_batch_closed = models.PositiveIntegerField(default=0)
+    pax_batches_rejected_by_dmm = models.PositiveIntegerField(default=0)
+    pax_total_batches_completed = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        db_table = "tms_portal_summary"
+        managed = True
+        ordering = ["-snapshot_date", "scope_level", "district_name", "block_name"]
+        indexes = [
+            models.Index(
+                fields=["snapshot_date", "financial_year", "scope_level"],
+                name="idx_tms_ps_date_fy_scope",
+            ),
+            models.Index(
+                fields=["snapshot_date", "financial_year", "scope_level", "district"],
+                name="idx_tms_ps_date_fy_sc_dist",
+            ),
+            models.Index(
+                fields=["snapshot_date", "financial_year", "scope_level", "training_plan"],
+                name="idx_tms_ps_date_fy_sc_plan",
+            ),
+            models.Index(
+                fields=["snapshot_date", "financial_year", "scope_level", "theme"],
+                name="idx_tms_ps_date_fy_sc_theme",
+            ),
+        ]
+
+    def to_summary_dict(self):
+        """Returns the exact JSON shape expected by PortalSummaryReportAPIView."""
+        ach_float = float(self.achievement_percentage or 0)
+        return {
+            "batch_counts": {
+                "1_total_batches_created": self.total_batches_created,
+                "2_scheduled_batches": self.scheduled_batches,
+                "3_batches_pending_at_dmm": self.batches_pending_at_dmm,
+                "4_ongoing_batches": self.ongoing_batches,
+                "5_completed_batches": self.completed_batches,
+                "6_completed_batches_for_verification": self.completed_batches_for_verification,
+                "7_completed_batch_closed": self.completed_batch_closed,
+                "8_batches_rejected_by_dmm": self.batches_rejected_by_dmm,
+                "9_total_batches_completed": self.total_batches_completed,
+                "9a_participants_trained": self.participants_trained,
+                "9b_participants_dropout": self.participants_dropout,
+                "10_total_target": self.total_target,
+                "11_participants_onboarded": self.participants_onboarded,
+                "12_participants_enrolled_in_batches": self.participants_enrolled_in_batches,
+                "13_remaining_participants_for_enrollment": self.remaining_participants_for_enrollment,
+                "14_achievement_percentage": f"{ach_float}%",
+            },
+            "participant_counts": {
+                "1_total_batches_created": self.pax_total_batches_created,
+                "2_scheduled_batches": self.pax_scheduled_batches,
+                "3_batches_pending_at_dmm": self.pax_batches_pending_at_dmm,
+                "4_ongoing_batches": self.pax_ongoing_batches,
+                "5_completed_batches": self.pax_completed_batches,
+                "6_completed_batches_for_verification": self.pax_completed_batches_for_verification,
+                "7_completed_batch_closed": self.pax_completed_batch_closed,
+                "8_batches_rejected_by_dmm": self.pax_batches_rejected_by_dmm,
+                "9_total_batches_completed": self.pax_total_batches_completed,
+                "9a_participants_trained": self.participants_trained,
+                "9b_participants_dropout": self.participants_dropout,
+                "10_total_target": None,
+                "11_participants_onboarded": None,
+                "12_participants_enrolled_in_batches": None,
+                "13_remaining_participants_for_enrollment": None,
+                "14_achievement_percentage": None,
+            },
+        }
+
+    def __str__(self):
+        loc = self.block_name or self.district_name or "UP STATE"
+        plan_lbl = self.training_plan_name or "ALL PLANS"
+        return f"[{self.snapshot_date}] {self.financial_year} | {self.scope_level} | {loc} | {plan_lbl}"     
+
+# LokOS SHG Sync Tracker Model
+class LokosSHGSyncTracker(SoftDeleteMixin):
+    id = models.BigAutoField(primary_key=True)
+    lokos_shg_code = models.CharField(max_length=100, unique=True, db_index=True)
+
+    STATUS_CHOICES = [
+        ("PENDING", "Pending"),
+        ("SUCCESS", "Success"),
+        ("FAILED", "Failed"),
+        ("NOT_FOUND", "Not Found in LokOS"),
+    ]
+    sync_status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="PENDING", db_index=True)
+    priority = models.PositiveSmallIntegerField(default=5, db_index=True)  # 1 = Urgent/New TR, 5 = Routine
+
+    last_synced_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    next_retry_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    retry_count = models.PositiveSmallIntegerField(default=0)
+
+    lokos_shg_updated_date = models.CharField(max_length=50, null=True, blank=True)  # from API "updated_date"
+    payload_hash = models.CharField(max_length=64, null=True, blank=True)            # SHA-256 to skip unchanged SHGs
+    last_error = models.TextField(null=True, blank=True)
+
+    class Meta:
+        db_table = "tms_lokos_shg_sync_tracker"
+        managed = True
+        indexes = [
+            models.Index(fields=["sync_status", "priority", "last_synced_at"]),
+            models.Index(fields=["next_retry_at"]),
+        ]        
+
+# Beneficiary PLD Transition Log Model
+class BeneficiaryPLDTransitionLog(SoftDeleteMixin):
+    id = models.BigAutoField(primary_key=True)
+
+    lokos_shg_code = models.CharField(max_length=100, db_index=True)
+    lokos_shg_name = models.CharField(max_length=255, null=True, blank=True)
+    lokos_member_code = models.CharField(max_length=100, db_index=True)
+    member_name = models.CharField(max_length=255, null=True, blank=True)
+
+    # Latest active TRBeneficiary reference & geography snapshot
+    tr_beneficiary = models.ForeignKey(
+        TRBeneficiary, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="pld_transitions"
+    )
+    district = models.ForeignKey(MasterDistrict, on_delete=models.DO_NOTHING, null=True, blank=True)
+    block = models.ForeignKey(MasterBlock, on_delete=models.DO_NOTHING, null=True, blank=True)
+    panchayat = models.ForeignKey(MasterPanchayat, on_delete=models.DO_NOTHING, null=True, blank=True)
+    village = models.ForeignKey(MasterVillage, on_delete=models.DO_NOTHING, null=True, blank=True)
+
+    # Transition Details
+    TRANSITION_CHOICES = [
+        ("FALSE_TO_TRUE", "False -> True (Became PLD)"),
+        ("TRUE_TO_FALSE", "True -> False (Removed from PLD)"),
+    ]
+    previous_pld_status = models.BooleanField()
+    new_pld_status = models.BooleanField()
+    transition_type = models.CharField(max_length=20, choices=TRANSITION_CHOICES, db_index=True)
+    transitioned_at = models.DateTimeField(default=timezone.now, db_index=True)
+    lokos_member_updated_date = models.CharField(max_length=50, null=True, blank=True)
+
+    # All 3 Occupations Snapshot at Time of Transition
+    pri_occupation = models.CharField(max_length=255, null=True, blank=True)
+    sec_occupation = models.CharField(max_length=255, null=True, blank=True)
+    tert_occupation = models.CharField(max_length=255, null=True, blank=True)
+
+    # Previous Occupations (Optional audit comparison)
+    prev_pri_occupation = models.CharField(max_length=255, null=True, blank=True)
+    prev_sec_occupation = models.CharField(max_length=255, null=True, blank=True)
+    prev_tert_occupation = models.CharField(max_length=255, null=True, blank=True)
+
+    # Distinguishes first-ever backfill from genuine live transitions
+    is_initial_sync = models.BooleanField(default=False, db_index=True)
+
+    class Meta:
+        db_table = "tms_beneficiary_pld_transition_log"
+        managed = True
+        ordering = ["-transitioned_at"]
+        indexes = [
+            models.Index(fields=["lokos_member_code", "transitioned_at"]),
+            models.Index(fields=["transition_type", "transitioned_at"]),
+            models.Index(fields=["district", "block", "transitioned_at"]),
+            models.Index(fields=["is_initial_sync", "transition_type"]),
+        ]        

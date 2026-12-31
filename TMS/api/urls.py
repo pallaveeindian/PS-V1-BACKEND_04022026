@@ -20,6 +20,10 @@ from TMS.api.PortalSummaryV2.views import *
 
 # New Staff TR Creation APIs
 from TMS.api.StaffList.views import *
+# Staff CUD
+from TMS.api.StaffList.create import StaffCreateAPIView
+from TMS.api.StaffList.update import StaffUpdateAPIView
+from TMS.api.StaffList.delete import StaffDeleteAPIView
 
 # MD Maam Dashboard endpoints
 from TMS.api.MD_maam_apis.views import *
@@ -39,6 +43,9 @@ from TMS.api.tc_module_apis.tr_participants import *
 from TMS.api.mt_apis_v2.views import *
 from TMS.api.mt_availibilityV2.views import *
 
+# Batch Reversal
+from TMS.api.batch_reversal.views import BatchReversalAPIView
+
 # Backlog Batch Creator
 from TMS.api.BacklogBatchCreator.views import *
 # Oneshot Batch Attendance api
@@ -46,6 +53,39 @@ from TMS.api.oneShotBatchAttendance.views import *
 
 # Benefeciary Attendance Calculator
 from TMS.api.BenefAttSumm.views import *
+
+# BULK TR Creator
+from TMS.api.bulkTRcreate.views import CreateBulkTrainingRequestOneShotAPIView
+
+# Sequence Participants api
+from TMS.api.TPlanSequence.views import TrainingPlanSequenceReportAPIView
+
+# Engagement Check api
+from TMS.api.EngagementCheck.views import ParticipantStatusCheckAPI
+
+# Sequence Plan Check api
+from TMS.api.SeqPlanCheck.views import SeqPlanCheckAPIView
+
+# Training Plan Sequence api
+from TMS.api.TPlanSequence.list import TrainingPlanSequenceListAPIView
+from TMS.api.TPlanSequence.create import CreateTrainingPlanSequenceAPIView
+from TMS.api.TPlanSequence.delete import DeleteTrainingPlanSequenceAPIView
+
+# Batch History Creation APi
+from TMS.api.BatchHistory_v1.views import *
+
+# Trained Particiapants Report API
+from TMS.api.TrainedParticipantsReport.views import (
+    TrainedParticipantsExportDownloadAPIView,
+    TrainedParticipantsExportStartAPIView,
+    TrainedParticipantsExportStatusAPIView,
+    TrainedParticipantsExportStreamAPIView,
+    TrainedParticipantsReportAPIView,
+)
+
+# BMS Lokos Sync service
+from TMS.api.LokosBeneficiarySync.views import LokosOnDemandSHGSyncAPIView
+from TMS.api.LokosBeneficiarySync.report_views import LokosSyncHealthStatusAPIView, PLDTransitionReportAPIView
 
 router = DefaultRouter()
 
@@ -463,4 +503,97 @@ urlpatterns = [
     path('server-time/', tms_views.ServerTimeAPIView.as_view(), name='server-time'),    
 
     path('recalculate-all-attendance/', RecalculateAllCompletedBatchAttendanceAPIView.as_view(), name='batch-recalculate-all-attendance'),
+
+    # Bulk Training Request Creation API
+    path(
+            'tr-bulk/create-oneshot/',
+            CreateBulkTrainingRequestOneShotAPIView.as_view(),
+            name='training-requests-create-oneshot'
+        ),    
+
+    # Training Plan Sequence Report API
+    path('reports/sequence-analytics/', TrainingPlanSequenceReportAPIView.as_view(), name='sequence-analytics-report'),
+
+    #Batch reversal
+    path(
+            'batch-reversal/',
+            BatchReversalAPIView.as_view(),
+            name='batch-reversal'
+        ),    
+
+    # Staff CUD apis
+    path('staffCUD/add/', StaffCreateAPIView.as_view(), name='staff-add'),
+    path('staffCUD/update/<str:employee_id>/', StaffUpdateAPIView.as_view(), name='staff-update'),
+    path('staffCUD/delete/<str:employee_id>/', StaffDeleteAPIView.as_view(), name='staff-delete'),
+
+    # Participant engagement Checks
+    path('participant/status/', ParticipantStatusCheckAPI.as_view(), name='participant_status_check'),
+
+    # Sequence Plan check
+    path("seq-plan-check/", SeqPlanCheckAPIView.as_view(), name="tms-seq-plan-check"),
+
+    # Training Plan Sequence Creation API
+    path('tplan-sequence/list/', TrainingPlanSequenceListAPIView.as_view(), name='list-sequence-plans'),
+    path('tplan-sequence/create/', CreateTrainingPlanSequenceAPIView.as_view(), name='create-sequence-plan'),
+    path('tplan-sequence/delete/<int:sequence_id>/', DeleteTrainingPlanSequenceAPIView.as_view(), name='delete-sequence-plan'),
+
+    # Batch History Creation API
+        path(
+        "register-batch-history/",
+        BatchHistoryCreateAPIView.as_view(),
+        name="batch-history-create",
+    ),
+
+    # Batch History List API
+    path(
+        "list-batch-history/",
+        BatchHistoryListAPIView.as_view(),
+        name="batch-history-list",
+    ),
+
+    # Reporting Section APIs
+    # Trained/Dropout Participants Report API
+    path(
+        "tms-reports/trained-participants/",
+        TrainedParticipantsReportAPIView.as_view(),
+        name="tms-trained-participants-report",
+    ),
+    path(
+        "tms-reports/trained-participants/export/start/",
+        TrainedParticipantsExportStartAPIView.as_view(),
+        name="tms-trained-participants-export-start",
+    ),
+    path(
+        "tms-reports/trained-participants/export/status/<str:job_id>/",
+        TrainedParticipantsExportStatusAPIView.as_view(),
+        name="tms-trained-participants-export-status",
+    ),
+    path(
+        "tms-reports/trained-participants/export/stream/<str:job_id>/",
+        TrainedParticipantsExportStreamAPIView.as_view(),
+        name="tms-trained-participants-export-stream",
+    ),
+    path(
+        "tms-reports/trained-participants/export/download/<str:job_id>/",
+        TrainedParticipantsExportDownloadAPIView.as_view(),
+        name="tms-trained-participants-export-download",
+    ),
+    # LokOS PLD Transition Report API
+    path(
+        "tms-reports/pld-transitions/",
+        PLDTransitionReportAPIView.as_view(),
+        name="tms-pld-transition-report",
+    ),  
+    
+    # BMS Lokos Sync service
+    path(
+        "lokos-sync/shg/",
+        LokosOnDemandSHGSyncAPIView.as_view(),
+        name="tms-lokos-ondemand-shg-sync",
+    ),    
+    path(
+        "lokos-sync/status/",
+        LokosSyncHealthStatusAPIView.as_view(),
+        name="tms-lokos-sync-health-status",
+    ),  
 ]

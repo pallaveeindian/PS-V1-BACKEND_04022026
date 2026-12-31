@@ -174,7 +174,7 @@ class BaseTMSModelViewSet(viewsets.ModelViewSet):
 class TargetsPagination(PageNumberPagination):
     page_size = 25
     page_size_query_param = 'page_size'
-    max_page_size = 1000
+    max_page_size = 5000
 
 # -------------------------------------------------------------------
 # Masters & Themes
@@ -344,6 +344,7 @@ class TrainingPartnerBankViewSet(BaseTMSModelViewSet):
 
 class TrainingPartnerCPViewSet(BaseTMSModelViewSet):
     serializer_class = TrainingPartnerCPSerializer
+    pagination_class = TargetsPagination
     queryset = tms_models.TrainingPartnerCP.objects.select_related(
         "partner", "master_user"
     )
@@ -392,8 +393,13 @@ class TrainingPartnerCPViewSet(BaseTMSModelViewSet):
                 param_q |= Q(created_by_id=created_by_param)
                 
             queryset = queryset.filter(param_q)
+            
+        # 4. SURGICAL ADDITION: Search by Name (Supports ?search=xyz or ?name=xyz)
+        search_query = self.request.query_params.get("search") or self.request.query_params.get("name")
+        if search_query:
+            queryset = queryset.filter(name__icontains=search_query)
 
-        # 4. Distinct must be called at the very end to clean up the INNER JOIN duplicates
+        # 5. Distinct must be called at the very end to clean up the INNER JOIN duplicates
         return queryset.distinct()
 
     def perform_create(self, serializer):
@@ -682,6 +688,25 @@ class TPCPToCentreViewSet(BaseTMSModelViewSet):
         return master_user, partner, contact_person, dtp, is_admin
 
     # ----------------------------------
+    # TPCP to Centre UNIQUE Validation
+    # ----------------------------------
+    def _validate_unique_assignment(self, contact_person_id, centre_id, exclude_id=None):
+        queryset = tms_models.TPCPToCentre.objects.filter(is_active=True)
+
+        if exclude_id is not None:
+            queryset = queryset.exclude(id=exclude_id)
+
+        if queryset.filter(contact_person_id=contact_person_id).exists():
+            raise PermissionDenied(
+                {"contact_person": "This contact person is already assigned to a centre."}
+            )
+
+        if queryset.filter(allocated_centre_id=centre_id).exists():
+            raise PermissionDenied(
+                {"allocated_centre": "This centre is already assigned to a contact person."}
+            )
+
+    # ----------------------------------
     # Queryset
     # ----------------------------------
     def get_queryset(self):
@@ -722,6 +747,8 @@ class TPCPToCentreViewSet(BaseTMSModelViewSet):
         contact_person_id = self.request.data.get("contact_person")
         centre_id = self.request.data.get("allocated_centre")
 
+        self._validate_unique_assignment(contact_person_id, centre_id)
+
         cp_obj = tms_models.TrainingPartnerCP.objects.select_related("partner").get(id=contact_person_id)
         centre_obj = tms_models.TrainingPartnerCentre.objects.select_related("partner").get(id=centre_id)
 
@@ -744,6 +771,19 @@ class TPCPToCentreViewSet(BaseTMSModelViewSet):
     def perform_update(self, serializer):
         master_user, partner, contact_person, dtp, is_admin = self._get_access()
         instance = self.get_object()
+
+        contact_person_id = self.request.data.get(
+            "contact_person", instance.contact_person_id
+        )
+        centre_id = self.request.data.get(
+            "allocated_centre", instance.allocated_centre_id
+        )
+
+        self._validate_unique_assignment(
+            contact_person_id,
+            centre_id,
+            exclude_id=instance.id,
+        )        
 
         if not is_admin:
             instance_partner = instance.contact_person.partner
@@ -1974,6 +2014,7 @@ class BatchesListView(APIView):
         batch_type = params.get("batch_type")
         status = params.get("status")
         level = params.get("level")
+        exclude_status = params.get("exclude_status")
 
         if centre_id:
             qs = qs.filter(centre_id=centre_id)
@@ -1986,6 +2027,9 @@ class BatchesListView(APIView):
 
         if level:
             qs = qs.filter(level=level)
+
+        if exclude_status:
+            qs = qs.exclude(status=exclude_status)
 
         # -------------------------
         # TRAINING PLAN FILTERS 
@@ -2005,7 +2049,7 @@ class BatchesListView(APIView):
             qs = qs.filter(training_plan__theme_id=theme_id)
 
         if partner_id:
-            qs = qs.filter(training_plan__partner_id=partner_id)
+            qs = qs.filter(partner_id=partner_id)
 
         if training_type:
             qs = qs.filter(participant_type=training_type)
@@ -2624,31 +2668,37 @@ class TrainingRequestListViewSet(ReadOnlyModelViewSet):
 # Check if participants are engaged in ongoing trainings (bulk API for TP onboarding)
 class BulkTrainingEngagementCheckAPI(APIView):
     """
-    Bulk check if participants are engaged in ongoing trainings.
+    Bulk check if participants have ALREADY successfully completed a specific training plan 
+    in the given financial year, OR are currently engaged in an active TrainingRequest 
+    with status 'BATCHING' for the same training plan, financial year, and district.
 
     Input:
     {
         "participant_type": "BENEFICIARY" | "TRAINER" | "STAFF",
-        "financial_year": "2023-24",  # Optional but recommended
+        "financial_year": "2023-24",
+        "training_plan_id": 15, # Required to check if they took THIS specific training
+        "district_id": 10,      # Optional/Supported if passed in payload
         "ids": ["id1", "id2", ...]
     }
 
     Output:
     {
         "eligible_ids": [...],
-        "engaged_ids": [...]
+        "engaged_ids": [...] # IDs of participants who already completed or are in BATCHING for this training
+        "engaged_id_trs": { "id1": 101, "id2": 102 } # Mapping of engaged participant IDs to their active TrainingRequest IDs
     }
     """
 
     def post(self, request):
         participant_type = request.data.get("participant_type")
         financial_year = request.data.get("financial_year")
+        training_plan_id = request.data.get("training_plan_id")
+        district_id = request.data.get("district_id") or request.data.get("district")
         ids = request.data.get("ids", [])
 
-        # SURGICAL FIX: Allow STAFF
         if participant_type not in ["BENEFICIARY", "TRAINER", "STAFF"]:
             return Response(
-                {"error": "Invalid participant_type"},
+                {"error": "Invalid participant_type. Must be BENEFICIARY, TRAINER, or STAFF."},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -2658,120 +2708,143 @@ class BulkTrainingEngagementCheckAPI(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        if not training_plan_id:
+            return Response(
+                {"error": "training_plan_id is required to verify past completion history."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
         engaged_ids = set()
 
         # -------------------------------
         # BENEFICIARY CASE
         # -------------------------------
         if participant_type == "BENEFICIARY":
-            # Rule 1: Check TRBeneficiary (Engaged if TrainingRequest is NOT COMPLETED/REJECTED)
-            tr_bens_qs = tms_models.TRBeneficiary.objects.exclude(
-                training__status__in=["COMPLETED", "REJECTED"]
-            ).filter(
+            # 1. Search for Successful Attendance Summaries for these members, for this specific plan & year
+            completed_summaries = tms_models.BeneficiaryAttendanceSummary.objects.filter(
+                is_active=True,
+                is_successful=True,
+                batch_beneficiary__isnull=False,
+                batch_beneficiary__is_active=True,
+                batch_beneficiary__beneficiary__is_active=True,
+                batch_beneficiary__beneficiary__lokos_member_code__in=ids,
+                training_request__is_active=True,
+                training_request__training_plan_id=training_plan_id
+            )
+            
+            if financial_year:
+                completed_summaries = completed_summaries.filter(training_request__financial_year=financial_year)
+                
+            completed_ids = set(map(str, completed_summaries.values_list("batch_beneficiary__beneficiary__lokos_member_code", flat=True)))
+
+            # 2. Check if already in another active TrainingRequest with status 'BATCHING'
+            batching_qs = tms_models.TRBeneficiary.objects.filter(
+                is_active=True,
                 lokos_member_code__in=ids,
-                training__is_active=True
+                training__is_active=True,
+                training__status="BATCHING",
+                training__training_plan_id=training_plan_id
             )
-            
-            # Apply strict Financial Year filter if provided
             if financial_year:
-                tr_bens_qs = tr_bens_qs.filter(training__financial_year=financial_year, is_active=True)
-                
-            engaged_tr_bens = tr_bens_qs.values_list("lokos_member_code", flat=True)
+                batching_qs = batching_qs.filter(training__financial_year=financial_year)
+            if district_id:
+                batching_qs = batching_qs.filter(training__district_id=district_id)
 
-            # Rule 2: Check BatchBeneficiary (Engaged if Batch is NOT COMPLETED/CLOSED/REVIEW)
-            batch_bens_qs = tms_models.BatchBeneficiary.objects.exclude(
-                batch__status__in=["COMPLETED", "CLOSED", "REVIEW"]
-            ).filter(
-                beneficiary__lokos_member_code__in=ids,
-                batch__is_active=True
-            )
-            
-            # Apply strict Financial Year filter if provided
-            if financial_year:
-                batch_bens_qs = batch_bens_qs.filter(batch__financial_year=financial_year, is_active=True)
-                
-            engaged_batch_bens = batch_bens_qs.values_list("beneficiary__lokos_member_code", flat=True)
+            batching_ids = set(map(str, batching_qs.values_list("lokos_member_code", flat=True)))
 
-            engaged_ids = set(map(str, engaged_tr_bens)).union(set(map(str, engaged_batch_bens)))
+            engaged_ids = completed_ids.union(batching_ids)
 
         # -------------------------------
         # TRAINER CASE
         # -------------------------------
         elif participant_type == "TRAINER":
-            # Rule 3: Check TRTrainer (Engaged if TrainingRequest is NOT COMPLETED/REJECTED)
-            tr_trainers_qs = tms_models.TRTrainer.objects.exclude(
-                training__status__in=["COMPLETED", "REJECTED"]
-            ).filter(
+            # 1. Trainers can be tracked via batch_trainer or batch_master_trainer depending on creation flow
+            completed_as_trainer = tms_models.BeneficiaryAttendanceSummary.objects.filter(
+                is_active=True,
+                is_successful=True,
+                batch_trainer__isnull=False,
+                batch_trainer__is_active=True,
+                batch_trainer__trainer__is_active=True,
+                batch_trainer__trainer__trainer_id__in=ids,
+                training_request__is_active=True,
+                training_request__training_plan_id=training_plan_id
+            )
+            
+            completed_as_master = tms_models.BeneficiaryAttendanceSummary.objects.filter(
+                is_active=True,
+                is_successful=True,
+                batch_master_trainer__isnull=False,
+                batch_master_trainer__is_active=True,
+                batch_master_trainer__master_trainer__is_active=True,
+                batch_master_trainer__master_trainer_id__in=ids,
+                training_request__is_active=True,
+                training_request__training_plan_id=training_plan_id
+            )
+            
+            if financial_year:
+                completed_as_trainer = completed_as_trainer.filter(training_request__financial_year=financial_year)
+                completed_as_master = completed_as_master.filter(training_request__financial_year=financial_year)
+
+            trainer_ids = set(map(str, completed_as_trainer.values_list("batch_trainer__trainer__trainer_id", flat=True)))
+            master_ids = set(map(str, completed_as_master.values_list("batch_master_trainer__master_trainer_id", flat=True)))
+
+            # 2. Check if already in another active TrainingRequest with status 'BATCHING'
+            batching_qs = tms_models.TRTrainer.objects.filter(
+                is_active=True,
+                trainer__is_active=True,
                 trainer_id__in=ids,
-                training__is_active=True
+                training__is_active=True,
+                training__status="BATCHING",
+                training__training_plan_id=training_plan_id
             )
-            
             if financial_year:
-                tr_trainers_qs = tr_trainers_qs.filter(training__financial_year=financial_year, is_active=True)
-                
-            engaged_tr_trainers = tr_trainers_qs.values_list("trainer_id", flat=True)
+                batching_qs = batching_qs.filter(training__financial_year=financial_year)
+            if district_id:
+                batching_qs = batching_qs.filter(training__district_id=district_id)
 
-            # Rule 4: Check BatchMasterTrainer (Engaged if Batch is NOT COMPLETED/CLOSED/REVIEW)
-            batch_master_trainers_qs = tms_models.BatchMasterTrainer.objects.exclude(
-                batch__status__in=["COMPLETED", "CLOSED", "REVIEW"]
-            ).filter(
-                master_trainer_id__in=ids,
-                batch__is_active=True
-            )
+            batching_ids = set(map(str, batching_qs.values_list("trainer_id", flat=True)))
             
-            if financial_year:
-                batch_master_trainers_qs = batch_master_trainers_qs.filter(batch__financial_year=financial_year, is_active=True)
-                
-            engaged_batch_master_trainers = batch_master_trainers_qs.values_list("master_trainer_id", flat=True)
-
-            # Rule 5: Check BatchTrainer (Engaged if Batch is NOT COMPLETED/CLOSED/REVIEW)
-            batch_trainers_qs = tms_models.BatchTrainer.objects.exclude(
-                batch__status__in=["COMPLETED", "CLOSED", "REVIEW"]
-            ).filter(
-                trainer__trainer_id__in=ids,
-                batch__is_active=True
-            )
-            
-            if financial_year:
-                batch_trainers_qs = batch_trainers_qs.filter(batch__financial_year=financial_year)
-                
-            engaged_batch_trainers = batch_trainers_qs.values_list("trainer__trainer_id", flat=True)
-
-            engaged_ids = set(map(str, engaged_tr_trainers)) \
-                .union(set(map(str, engaged_batch_master_trainers))) \
-                .union(set(map(str, engaged_batch_trainers)))
+            engaged_ids = trainer_ids.union(master_ids).union(batching_ids)
 
         # -------------------------------
-        # STAFF CASE (SURGICAL ADDITION)
+        # STAFF CASE 
         # -------------------------------
         elif participant_type == "STAFF":
-            # Rule 6: Check TRStaff (Engaged if TrainingRequest is NOT COMPLETED/REJECTED)
-            tr_staff_qs = tms_models.TRStaff.objects.exclude(
-                training__status__in=["COMPLETED", "REJECTED"]
-            ).filter(
+            # 1. Search for Successful Attendance Summaries
+            completed_summaries = tms_models.BeneficiaryAttendanceSummary.objects.filter(
+                is_active=True,
+                is_successful=True,
+                batch_staff__isnull=False,
+                batch_staff__is_active=True,
+                batch_staff__staff__is_active=True,
+                batch_staff__staff__staff_id__in=ids,  # Or batch_staff__staff_id__in depending on your exact FK setup
+                training_request__is_active=True,
+                training_request__training_plan_id=training_plan_id
+            )
+            
+            if financial_year:
+                completed_summaries = completed_summaries.filter(training_request__financial_year=financial_year)
+                
+            # Note: Assuming TRStaff maps to StaffProfile. If the frontend sends the StaffProfile DB ID, map it correctly.
+            completed_ids = set(map(str, completed_summaries.values_list("batch_staff__staff_id", flat=True)))
+
+            # 2. Check if already in another active TrainingRequest with status 'BATCHING'
+            batching_qs = tms_models.TRStaff.objects.filter(
+                is_active=True,
+                staff__is_active=True,
                 staff_id__in=ids,
-                training__is_active=True
+                training__is_active=True,
+                training__status="BATCHING",
+                training__training_plan_id=training_plan_id
             )
-            
             if financial_year:
-                tr_staff_qs = tr_staff_qs.filter(training__financial_year=financial_year, is_active=True)
-                
-            engaged_tr_staff = tr_staff_qs.values_list("staff_id", flat=True)
+                batching_qs = batching_qs.filter(training__financial_year=financial_year)
+            if district_id:
+                batching_qs = batching_qs.filter(training__district_id=district_id)
 
-            # Rule 7: Check BatchStaff (Engaged if Batch is NOT COMPLETED/CLOSED/REVIEW)
-            batch_staff_qs = tms_models.BatchStaff.objects.exclude(
-                batch__status__in=["COMPLETED", "CLOSED", "REVIEW"]
-            ).filter(
-                staff__staff_id__in=ids,
-                batch__is_active=True
-            )
-            
-            if financial_year:
-                batch_staff_qs = batch_staff_qs.filter(batch__financial_year=financial_year, is_active=True)
-                
-            engaged_batch_staff = batch_staff_qs.values_list("staff__staff_id", flat=True)
+            batching_ids = set(map(str, batching_qs.values_list("staff_id", flat=True)))
 
-            engaged_ids = set(map(str, engaged_tr_staff)).union(set(map(str, engaged_batch_staff)))
+            engaged_ids = completed_ids.union(batching_ids)
 
         # -------------------------------
         # FINAL RESPONSE
